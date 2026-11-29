@@ -159,6 +159,24 @@ function check(name, cond, detail = '') { results.push(cond); console.log(`${con
     seen.length === 3 && seen.every((h) => !h.includes('SECRET')) && seen[0].includes('ns=docker.io') && seen[1].includes('scope=repository') && seen[2].includes('sig=abc'),
     seen.join(' | '));
 }
+// 11. OCI 1.1 referrers endpoint is in scope: protected mode mints a token for it, shorthand names are rewritten, account mode uses the pool
+{
+  const seen = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const u = new URL(typeof input === 'string' ? input : input.url);
+    seen.push({ host: u.host, path: u.pathname, auth: new Headers(init.headers || {}).get('authorization') || '' });
+    if (u.host === 'auth.docker.io') return new Response(JSON.stringify({ token: 'tok-' + (new Headers(init.headers || {}).get('authorization') ? 'acct' : 'anon'), expires_in: 300 }));
+    return new Response('{"manifests":[]}', { status: 200, headers: { 'content-type': 'application/vnd.oci.image.index.v1+json' } });
+  };
+  const t = await jwt('repository:library/alpine:pull');
+  let r = await call('/v2/library/alpine/referrers/sha256:abc', { PROXY_TOKEN_KEY: KEY }, { authorization: 'Bearer ' + t });
+  check('protected: /v2/<repo>/referrers/<digest> → 200, upstream called with Worker-minted anonymous Bearer', r.status === 200 && seen.at(-1).path === '/v2/library/alpine/referrers/sha256:abc' && seen.at(-1).auth === 'Bearer tok-anon', `status=${r.status} upstream=${JSON.stringify(seen.at(-1))}`);
+  const t2 = await jwt('repository:alpine:pull');
+  r = await call('/v2/alpine/referrers/sha256:abc', { PROXY_TOKEN_KEY: KEY }, { authorization: 'Bearer ' + t2 });
+  check('protected: shorthand /v2/alpine/referrers/<digest> → rewritten to library/alpine, proxy JWT scope accepted', r.status === 200 && seen.at(-1).path === '/v2/library/alpine/referrers/sha256:abc', `status=${r.status} upstream=${JSON.stringify(seen.at(-1))}`);
+  r = await call('/v2/library/alpine/referrers/sha256:abc', { DH_USERNAME: 'u', DH_PASSWORD: 'p' });
+  check('account mode: referrers goes through the account pool (account token, not anonymous passthrough)', r.status === 200 && seen.at(-1).auth === 'Bearer tok-acct', `status=${r.status} upstream=${JSON.stringify(seen.at(-1))}`);
+}
 console.error = origErr;
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);
 process.exit(results.every(Boolean) ? 0 : 1);

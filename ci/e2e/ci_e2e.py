@@ -468,7 +468,7 @@ def run_probes(mode, m, results):
     if ref_digest and tok and expect_pull_ok:
         st, h, b, _, _ = get_with_auth_retry(f"/v2/library/alpine/referrers/{ref_digest}", tok, basic_ok, accept="application/vnd.oci.image.index.v1+json")
         check("GET /v2/<repo>/referrers/<digest> (OCI 1.1) → 200/404 via the proxy", st in (200, 404),
-              f"status={st} ({'no scope minted: getScopeForPath has no referrers rule' if protected else 'passthrough'})")
+              f"status={st} ({'Worker-minted token' if protected or account_mode else 'passthrough'})")
     # blob via rewritten 307 → /redirect_to_<cdn>/… and digest check
     digest = None
     manifests = index.get("manifests") if "manifests" in index else None

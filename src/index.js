@@ -187,10 +187,11 @@ function accountConfigured(env) {
   return !!(env && (env.DB || (env.DH_USERNAME && env.DH_PASSWORD)));
 }
 
-/** 由请求路径推断 token scope；null 表示不需要鉴权。 */
+/** 由请求路径推断 token scope；null 表示不需要鉴权。
+ *  覆盖 OCI Distribution 的 manifests / blobs / tags 与 OCI 1.1 的 referrers（docker 拉 ATTH/签名时请求）。 */
 function getScopeForPath(pathname) {
   if (pathname === '/v2' || pathname === '/v2/') return '';
-  const m = pathname.match(/^\/v2\/(.+)\/(?:manifests|blobs|tags)\//);
+  const m = pathname.match(/^\/v2\/(.+)\/(?:manifests|blobs|tags|referrers)\//);
   return m ? `repository:${m[1]}:pull` : null;
 }
 
@@ -500,10 +501,10 @@ async function handleCdnRedirect(request, url, env) {
 
 /**
  * Docker Hub 官方镜像存放在 library/ 命名空间下。客户端拉 <domain>/nginx 不会自动补 library/，
- * 这里把单段镜像名改写为 /v2/library/<name>/...。多段名与已是 library/ 的不变。
+ * 这里把单段镜像名改写为 /v2/library/<name>/...（含 OCI 1.1 referrers）。多段名与已是 library/ 的不变。
  */
 function rewriteOfficialImage(pathname) {
-  const m = pathname.match(/^\/v2\/([^/]+)\/(manifests|blobs|tags)\/(.*)$/);
+  const m = pathname.match(/^\/v2\/([^/]+)\/(manifests|blobs|tags|referrers)\/(.*)$/);
   if (m && !m[1].includes('/')) {
     return `/v2/library/${m[1]}/${m[2]}/${m[3]}`;
   }
