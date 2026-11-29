@@ -144,6 +144,21 @@ function check(name, cond, detail = '') { results.push(cond); console.log(`${con
     `headers=${names(prot)}`);
   check('/token passthrough: client Authorization kept (own Docker Hub creds), junk dropped', token.host === 'auth.docker.io' && token.headers.find(([k]) => k === 'authorization')?.[1] === 'Bearer client-dockerhub-token' && junk(token).length === 0, `headers=${names(token)}`);
 }
+// 10. `?key=<ACCESS_KEY>` is accepted by the proxy but never leaks into upstream URLs; other query params are preserved
+{
+  const seen = [];
+  globalThis.fetch = async (input) => {
+    const u = new URL(typeof input === 'string' ? input : input.url);
+    seen.push(u.href);
+    return u.host === 'auth.docker.io' ? new Response(JSON.stringify({ token: 'tok', expires_in: 300 })) : new Response('{}', { status: 200 });
+  };
+  await call('/v2/library/alpine/manifests/latest?key=SECRET&ns=docker.io', {});                                       // passthrough → registry
+  await call('/token?service=registry.docker.io&scope=repository:library/alpine:pull&key=SECRET', {});               // /token passthrough → auth.docker.io
+  await call('/redirect_to_production.cloudflare.docker.com/x?sig=abc&key=SECRET', {});                               // CDN
+  check('?key= never reaches upstream URLs; other params preserved',
+    seen.length === 3 && seen.every((h) => !h.includes('SECRET')) && seen[0].includes('ns=docker.io') && seen[1].includes('scope=repository') && seen[2].includes('sig=abc'),
+    seen.join(' | '));
+}
 console.error = origErr;
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);
 process.exit(results.every(Boolean) ? 0 : 1);

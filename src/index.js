@@ -139,7 +139,7 @@ async function proxyAuth(request, url, env) {
     });
   }
 
-  const upstream = `https://${AUTH_HOST}${url.pathname}${url.search}`;
+  const upstream = `https://${AUTH_HOST}${url.pathname}${upstreamSearch(url.search)}`;
   // 透传：客户端可能用自己的 Docker Hub 凭据（docker login）取 token，保留其 Authorization
   const headers = buildUpstreamHeaders(request, { keepAuth: true });
   if (env && env.DH_USERNAME && env.DH_PASSWORD) {
@@ -153,7 +153,7 @@ async function proxyAuth(request, url, env) {
 async function proxyRegistry(request, url, env) {
   const originalPath = url.pathname;
   const upstreamPath = rewriteOfficialImage(originalPath);
-  const upstream = `https://${REGISTRY_HOST}${upstreamPath}${url.search}`;
+  const upstream = `https://${REGISTRY_HOST}${upstreamPath}${upstreamSearch(url.search)}`;
   // 客户端侧 scope（原始路径）与上游侧 scope（改写后路径）解耦。
   const proxyScope = getScopeForPath(originalPath);
   const accountScope = getScopeForPath(upstreamPath);
@@ -480,7 +480,7 @@ async function handleCdnRedirect(request, url, env) {
   if (!parsed || !isAllowedUpstream(parsed.host)) {
     return new Response('forbidden upstream', { status: 403, headers: corsBase() });
   }
-  const upstream = `https://${parsed.host}${parsed.path}${url.search}`;
+  const upstream = `https://${parsed.host}${parsed.path}${upstreamSearch(url.search)}`;
   // CDN 用签名 URL 鉴权：不转发客户端的 Authorization（保护模式下即 proxy JWT）与 Cookie（白名单默认不带）
   const headers = buildUpstreamHeaders(request);
   const res = await upstreamFetch(upstream, { method: request.method, headers, redirect: 'manual' });
@@ -572,6 +572,16 @@ function buildUpstreamHeaders(request, { keepAuth = false } = {}) {
   }
   h.set('accept-encoding', 'identity'); // 上游不压缩，便于透传 content-length 与 digest 校验
   return h;
+}
+
+/** 上游 URL 的查询串：剥掉代理自己的参数（`key` 是 ACCESS_KEY 的另一种传法，绝不能进上游 URL），其余原样透传。 */
+function upstreamSearch(search) {
+  if (!search) return '';
+  const params = new URLSearchParams(search);
+  if (!params.has('key')) return search; // 不含 key 时保持原始编码
+  params.delete('key');
+  const s = params.toString();
+  return s ? '?' + s : '';
 }
 
 function corsBase() {
