@@ -117,6 +117,33 @@ function check(name, cond, detail = '') { results.push(cond); console.log(`${con
   check('CDN redirect path: Authorization and Cookie are not forwarded', r.status === 200 && !names.includes('authorization') && !names.includes('cookie'), `headers=${names}`);
   check('CDN redirect path: Accept/Range still forwarded', names.includes('accept') && names.includes('range'), `headers=${names}`);
 }
+// 9. upstream request headers are an allowlist: client Cookie / X-Access-Key / cf-* / via / baggage never reach the registry,
+//    client Authorization is kept only on the passthrough paths (non-protected /v2, /token) and never in protected mode
+{
+  const seen = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const u = new URL(typeof input === 'string' ? input : input.url);
+    seen.push({ host: u.host, path: u.pathname, headers: [...new Headers(init.headers || {}).entries()].map(([k, v]) => [k.toLowerCase(), v]) });
+    if (u.host === 'auth.docker.io') return new Response(JSON.stringify({ token: 'tok-anon', expires_in: 300 }));
+    return new Response('{}', { status: 200 });
+  };
+  const client = { authorization: 'Bearer client-dockerhub-token', cookie: 'session=abc', 'x-access-key': 'leak', 'cf-connecting-ip': '1.2.3.4', via: '1.1 x', baggage: 'trigger=api', referer: 'http://proxy/v2/x', accept: 'application/vnd.oci.image.index.v1+json', 'user-agent': 'docker/29', range: 'bytes=0-9', 'accept-encoding': 'gzip' };
+  const names = (s) => s.headers.map(([k]) => k);
+  await call('/v2/library/alpine/manifests/latest', {}, client);              // passthrough → registry
+  const t = await jwt('repository:library/alpine:pull');                      // valid proxy JWT for the protected request
+  await call('/v2/library/alpine/manifests/latest', { PROXY_TOKEN_KEY: KEY }, { ...client, authorization: 'Bearer ' + t });  // protected (no account) → registry with Worker-minted Bearer
+  await call('/token?service=registry.docker.io&scope=repository:library/alpine:pull', {}, client);  // /token passthrough → auth.docker.io
+  const passthrough = seen[0];
+  const prot = seen.find((s) => s.host === 'registry-1.docker.io' && s !== passthrough);
+  const token = seen.find((s) => s.host === 'auth.docker.io' && names(s).includes('user-agent'));  // client-driven passthrough carries the client UA, Worker mints do not
+  const junk = (s) => names(s).filter((k) => ['cookie', 'x-access-key', 'cf-connecting-ip', 'via', 'baggage', 'referer'].includes(k));
+  check('passthrough /v2: client Authorization kept, junk headers dropped, accept-encoding forced to identity',
+    passthrough.headers.find(([k]) => k === 'authorization')?.[1] === 'Bearer client-dockerhub-token' && junk(passthrough).length === 0 && passthrough.headers.find(([k]) => k === 'accept-encoding')?.[1] === 'identity' && names(passthrough).includes('range'),
+    `headers=${names(passthrough)}`);
+  check('protected /v2: client proxy JWT NOT forwarded upstream (Worker sets its own Bearer)', !junk(prot).length && !(prot.headers.find(([k]) => k === 'authorization')?.[1] || '').includes(t) && (prot.headers.find(([k]) => k === 'authorization')?.[1] || '').startsWith('Bearer tok-'),
+    `headers=${names(prot)}`);
+  check('/token passthrough: client Authorization kept (own Docker Hub creds), junk dropped', token.host === 'auth.docker.io' && token.headers.find(([k]) => k === 'authorization')?.[1] === 'Bearer client-dockerhub-token' && junk(token).length === 0, `headers=${names(token)}`);
+}
 console.error = origErr;
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);
 process.exit(results.every(Boolean) ? 0 : 1);

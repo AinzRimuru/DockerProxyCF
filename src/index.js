@@ -25,24 +25,11 @@ const REDIRECT_PREFIX = 'redirect_to_'; // 上游 3xx 改写前缀：CDN 跳转�
 const PROXY_TOKEN_TTL = 3600; // proxy token 有效期（秒）
 const COOLDOWN_MS = 6 * 60 * 60 * 1000; // 账号触发 429 后冷却 6 小时
 
-// 转发到上游时要丢弃的 hop-by-hop / CF 注入请求头（fetch 会按 URL 自动设置 Host）。
-const DROP_REQ_HEADERS = [
-  'host',
-  'cf-connecting-ip',
-  'cf-ipcountry',
-  'cf-ipcity',
-  'cf-iplongitude',
-  'cf-iplatitude',
-  'cf-ray',
-  'cf-visitor',
-  'cf-worker',
-  'cf-pw-cache-status',
-  'x-forwarded-for',
-  'x-forwarded-proto',
-  'x-real-ip',
-  'cdn-loop',
-  'via',
-];
+// 转发到上游的请求头白名单（host 由 fetch 按 URL 自动设置，hop-by-hop 头由运行时处理）。
+// docker / containerd 原生只会带 user-agent / accept / accept-encoding / authorization / range 等；
+// Cookie、X-Access-Key、cf-*、x-forwarded-*、via、baggage、referer 等一律不转发（CI 的 MITM 抓包逐条核对）。
+// authorization 默认不转发：透传路径由调用方按需保留，账号池 / 匿名回源由 Worker 自行设置。
+const FORWARD_REQ_HEADERS = ['accept', 'accept-encoding', 'user-agent', 'range', 'if-range'];
 
 // 账号 token 缓存：`username|scope` -> { token, expiresAt }
 const tokenCache = new Map();
@@ -153,7 +140,8 @@ async function proxyAuth(request, url, env) {
   }
 
   const upstream = `https://${AUTH_HOST}${url.pathname}${url.search}`;
-  const headers = buildUpstreamHeaders(request);
+  // 透传：客户端可能用自己的 Docker Hub 凭据（docker login）取 token，保留其 Authorization
+  const headers = buildUpstreamHeaders(request, { keepAuth: true });
   if (env && env.DH_USERNAME && env.DH_PASSWORD) {
     headers.set('Authorization', 'Basic ' + btoa(`${env.DH_USERNAME}:${env.DH_PASSWORD}`));
   }
@@ -178,8 +166,8 @@ async function proxyRegistry(request, url, env) {
     if (!allowed) return unauthorizedResponse(url, proxyScope);
   }
 
-  const headers = buildUpstreamHeaders(request);
-  if (protectedMode) headers.delete('authorization');
+  // 保护模式绝不转发客户端凭据（proxy JWT 对上游无效）；透传模式保留客户端自己的 Docker Hub token
+  const headers = buildUpstreamHeaders(request, { keepAuth: !protectedMode });
   const useAccount = accountConfigured(env) && accountScope !== null;
 
   let res;
@@ -493,10 +481,8 @@ async function handleCdnRedirect(request, url, env) {
     return new Response('forbidden upstream', { status: 403, headers: corsBase() });
   }
   const upstream = `https://${parsed.host}${parsed.path}${url.search}`;
+  // CDN 用签名 URL 鉴权：不转发客户端的 Authorization（保护模式下即 proxy JWT）与 Cookie（白名单默认不带）
   const headers = buildUpstreamHeaders(request);
-  // CDN 用签名 URL 鉴权：不转发客户端的 Authorization（保护模式下即 proxy JWT）与 Cookie
-  headers.delete('authorization');
-  headers.delete('cookie');
   const res = await upstreamFetch(upstream, { method: request.method, headers, redirect: 'manual' });
   const h = new Headers(res.headers);
   stripRevealingHeaders(h);
@@ -574,10 +560,17 @@ function passthrough(res) {
   return new Response(res.body, { status: res.status, headers });
 }
 
-function buildUpstreamHeaders(request) {
-  const h = new Headers(request.headers);
-  for (const key of DROP_REQ_HEADERS) h.delete(key);
-  h.set('accept-encoding', 'identity');
+function buildUpstreamHeaders(request, { keepAuth = false } = {}) {
+  const h = new Headers();
+  for (const key of FORWARD_REQ_HEADERS) {
+    const v = request.headers.get(key);
+    if (v !== null) h.set(key, v);
+  }
+  if (keepAuth) {
+    const auth = request.headers.get('authorization');
+    if (auth !== null) h.set('authorization', auth);
+  }
+  h.set('accept-encoding', 'identity'); // 上游不压缩，便于透传 content-length 与 digest 校验
   return h;
 }
 
