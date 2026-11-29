@@ -619,8 +619,10 @@ def analyse(mode, m, collected, offset, results):
         expected_basic = {"Basic " + b64(f"{a['username']}:{a['password']}") for a in m["accounts"]}
         bad = [hget(f["req"]["headers"], "authorization") for f in mints if hget(f["req"]["headers"], "authorization") not in expected_basic]
         check("upstream auth.docker.io: Worker-initiated mints always use Basic <configured account>", not bad, f"bad={[b[:30] + '…' if b else b for b in bad][:3]} of {len(mints)}")
-        if not HAVE_REAL_CREDS and len(mints) > 20:
-            log(f"    info: {len(mints)} token mints for one tiny pull — a failing mint is not cached, so every client request retries N accounts × auth.docker.io (no negative cache/backoff)")
+        if not HAVE_REAL_CREDS:
+            # one pull touches ≤ 4 scopes (ping + 3 images); with a 30s negative cache each account|scope is minted at most ~2×
+            check("mint failures are negatively cached (no hammering of auth.docker.io with bad credentials)", len(mints) <= 8 * len(m["accounts"]),
+                  f"{len(mints)} mints for {len(m['accounts'])} account(s) during the whole run")
     else:
         withauth = [f for f in mints if hget(f["req"]["headers"], "authorization")]
         check("upstream auth.docker.io: anonymous token requests carry no Authorization", not withauth, f"{len(withauth)} with auth")

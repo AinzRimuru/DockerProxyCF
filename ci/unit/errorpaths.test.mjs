@@ -43,8 +43,8 @@ function check(name, cond, detail = '') { results.push(cond); console.log(`${con
 // 1. protected+anon, auth.docker.io 500 → 502 UPSTREAM_TOKEN_FAILED, sanitized body, detail only in logs
 {
   logLines = []; mockUpstream({ authStatus: 500 });
-  const t = await jwt('repository:library/alpine:pull');
-  const r = await call('/v2/library/alpine/manifests/latest', { PROXY_TOKEN_KEY: KEY }, { authorization: 'Bearer ' + t });
+  const t = await jwt('repository:library/redis:pull');   // scope only used by this block (mint failures are negatively cached for 30s)
+  const r = await call('/v2/library/redis/manifests/latest', { PROXY_TOKEN_KEY: KEY }, { authorization: 'Bearer ' + t });
   const body = await r.text();
   check('auth 500 → 502 UPSTREAM_TOKEN_FAILED', r.status === 502 && body.includes('"UPSTREAM_TOKEN_FAILED"'), `status=${r.status} body=${body}`);
   check('auth 500 → body has no upstream status/host text', !/500|auth\.docker\.io|token endpoint/.test(body), body);
@@ -176,6 +176,19 @@ function check(name, cond, detail = '') { results.push(cond); console.log(`${con
   check('protected: shorthand /v2/alpine/referrers/<digest> → rewritten to library/alpine, proxy JWT scope accepted', r.status === 200 && seen.at(-1).path === '/v2/library/alpine/referrers/sha256:abc', `status=${r.status} upstream=${JSON.stringify(seen.at(-1))}`);
   r = await call('/v2/library/alpine/referrers/sha256:abc', { DH_USERNAME: 'u', DH_PASSWORD: 'p' });
   check('account mode: referrers goes through the account pool (account token, not anonymous passthrough)', r.status === 200 && seen.at(-1).auth === 'Bearer tok-acct', `status=${r.status} upstream=${JSON.stringify(seen.at(-1))}`);
+}
+// 12. mint failures are negatively cached: a burst of client retries does not hammer auth.docker.io
+{
+  let authCalls = 0;
+  globalThis.fetch = async (input) => {
+    const u = new URL(typeof input === 'string' ? input : input.url);
+    if (u.host === 'auth.docker.io') { authCalls++; return new Response('{}', { status: 401 }); }
+    return new Response('{}', { status: 200 });
+  };
+  const env = { DH_USERNAME: 'neg-user', DH_PASSWORD: 'nope' };
+  const statuses = [];
+  for (let i = 0; i < 6; i++) statuses.push((await call('/v2/', env)).status);
+  check('bad credentials: 6 requests → auth.docker.io hit once (negative cache), every answer 503 UPSTREAM_AUTH_FAILED', authCalls === 1 && statuses.every((s) => s === 503), `authCalls=${authCalls} statuses=${statuses}`);
 }
 console.error = origErr;
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);

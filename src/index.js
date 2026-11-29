@@ -34,6 +34,7 @@ const FORWARD_REQ_HEADERS = ['accept', 'accept-encoding', 'user-agent', 'range',
 // 账号 token 缓存：`username|scope` -> { token, expiresAt }
 const tokenCache = new Map();
 const TOKEN_CACHE_MAX = 1000;
+const MINT_FAIL_TTL = 30 * 1000; // 取 token 失败的负向缓存时长
 
 // ===== 错误码 =====
 // 内部一律 throw new ProxyError(key, detail)；对外响应只含 code + 固定文案（registry 风格 JSON），
@@ -221,28 +222,38 @@ async function mintToken(env, account, scope) {
   const key = `${account ? account.username : '__anon__'}|${scope}`;
   const now = Date.now();
   const cached = tokenCache.get(key);
-  if (cached && cached.expiresAt > now) return cached.token;
-
-  const params = new URLSearchParams();
-  params.set('service', AUTH_SERVICE);
-  if (scope) params.set('scope', scope);
-
-  const res = await upstreamFetch(`https://${AUTH_HOST}/token?${params.toString()}`, {
-    headers: account ? { Authorization: 'Basic ' + btoa(`${account.username}:${account.password}`) } : {},
-  });
-  if (!res.ok) {
-    // 401/403 = 配置的凭据被拒（配置问题，重试无用）；其它 = token 服务异常。状态码只进日志。
-    const rejected = account && (res.status === 401 || res.status === 403);
-    throw new ProxyError(rejected ? 'UPSTREAM_AUTH_FAILED' : 'UPSTREAM_TOKEN_FAILED', `${AUTH_HOST} token endpoint answered ${res.status}`);
+  if (cached && cached.expiresAt > now) {
+    if (cached.error) throw cached.error; // 负向缓存命中：短时间内直接失败，不再打 auth.docker.io
+    return cached.token;
   }
-  const data = await res.json().catch(() => null);
-  const token = data && (data.token || data.access_token);
-  if (!token) throw new ProxyError('UPSTREAM_TOKEN_FAILED', `${AUTH_HOST} token response had no token`);
 
-  if (tokenCache.size > TOKEN_CACHE_MAX) tokenCache.clear();
-  const expiresIn = Number(data.expires_in) || 300;
-  tokenCache.set(key, { token, expiresAt: now + Math.max(60, expiresIn - 60) * 1000 });
-  return token;
+  try {
+    const params = new URLSearchParams();
+    params.set('service', AUTH_SERVICE);
+    if (scope) params.set('scope', scope);
+
+    const res = await upstreamFetch(`https://${AUTH_HOST}/token?${params.toString()}`, {
+      headers: account ? { Authorization: 'Basic ' + btoa(`${account.username}:${account.password}`) } : {},
+    });
+    if (!res.ok) {
+      // 401/403 = 配置的凭据被拒（配置问题，重试无用）；其它 = token 服务异常。状态码只进日志。
+      const rejected = account && (res.status === 401 || res.status === 403);
+      throw new ProxyError(rejected ? 'UPSTREAM_AUTH_FAILED' : 'UPSTREAM_TOKEN_FAILED', `${AUTH_HOST} token endpoint answered ${res.status}`);
+    }
+    const data = await res.json().catch(() => null);
+    const token = data && (data.token || data.access_token);
+    if (!token) throw new ProxyError('UPSTREAM_TOKEN_FAILED', `${AUTH_HOST} token response had no token`);
+
+    if (tokenCache.size > TOKEN_CACHE_MAX) tokenCache.clear();
+    const expiresIn = Number(data.expires_in) || 300;
+    tokenCache.set(key, { token, expiresAt: now + Math.max(60, expiresIn - 60) * 1000 });
+    return token;
+  } catch (e) {
+    // 失败也缓存一小段时间：凭据失效 / auth.docker.io 异常时，docker 的重试和账号池轮换不会每个请求都打一次 token 端点
+    if (tokenCache.size > TOKEN_CACHE_MAX) tokenCache.clear();
+    tokenCache.set(key, { token: null, expiresAt: now + MINT_FAIL_TTL, error: e });
+    throw e;
+  }
 }
 
 /** 匿名回源（保护模式未配账号时）：Worker 自取向 auth.docker.io 的匿名 token，401(scope 不符) 同 anonymous 重试一次。 */
