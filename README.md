@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  🎮 <strong>在线演示</strong>：<a href="https://docker.rimuru.cc">https://docker.rimuru.cc</a>　·　<code>docker pull docker.rimuru.cc/alpine</code>
+  🌐 <strong>公开实例</strong>：<a href="https://docker.rimuru.cc">docker.rimuru.cc</a>　·　<code>docker pull docker.rimuru.cc/alpine</code>
 </p>
 
 > 仅支持 `docker pull`（GET/HEAD），不支持 push 等写操作。
@@ -45,7 +45,7 @@
 
 ## 快速开始 Quick Start
 
-**直接拉取**（把 `<你的域名>` 换成你自己的域名；也可先用演示站点 `docker.rimuru.cc` 体验）：
+**直接拉取**（把 `<你的域名>` 换成你自己的域名；不想自己部署，也可以直接用公开实例 `docker.rimuru.cc`）：
 
 ```bash
 # 官方镜像（library/ 可省略）
