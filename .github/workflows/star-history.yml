@@ -11,7 +11,7 @@ name: Star History
 
 on:
   schedule:
-    - cron: '0 */6 * * *'   # 每 6 小时刷新一次（UTC）
+    - cron: '23 0 * * 1'     # 每周一 00:23 UTC 刷新一次（避开整点调度高峰；GitHub 定时任务可能有几分钟延迟）
   watch:
     types: [started]        # 有人 star 时立即刷新（仅对默认分支上的 workflow 生效）
   workflow_dispatch:        # 手动触发（首次部署 / 临时刷新用）
