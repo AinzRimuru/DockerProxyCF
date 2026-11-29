@@ -12,6 +12,7 @@
  *  - 单账号回退：未绑定 D1 时用 DH_USERNAME / DH_PASSWORD（无冷却轮换）。
  *  - PROXY_TOKEN_KEY：token 保护。/token 只签发 proxy token，真实账号 token 仅 Worker 内部使用。
  *  - ACCESS_KEY（可选）：访问控制（docker login 密码位）。
+ *  - 错误处理：内部一律 throw ProxyError(key)，对外只返回 errors[].code + 固定文案；上游状态码、底层异常文本仅写日志。
  *
  * 其它：blob 透传 307 到 CDN；官方镜像自动补 library/；仅 pull（GET/HEAD/OPTIONS）。
  */
@@ -47,15 +48,51 @@ const DROP_REQ_HEADERS = [
 const tokenCache = new Map();
 const TOKEN_CACHE_MAX = 1000;
 
+// ===== 错误码 =====
+// 内部一律 throw new ProxyError(key, detail)；对外响应只含 code + 固定文案（registry 风格 JSON），
+// detail（上游状态码、底层异常文本等）只写 console.error，绝不进响应体，避免泄露内部信息。
+const ERRORS = {
+  UPSTREAM_AUTH_FAILED: { status: 503, code: 'UPSTREAM_AUTH_FAILED', message: 'upstream authentication failed' },
+  UPSTREAM_TOKEN_FAILED: { status: 502, code: 'UPSTREAM_TOKEN_FAILED', message: 'upstream token service failed' },
+  UPSTREAM_UNAVAILABLE: { status: 502, code: 'UPSTREAM_UNAVAILABLE', message: 'upstream is unreachable' },
+  INTERNAL: { status: 500, code: 'INTERNAL', message: 'internal proxy error' },
+};
+
+class ProxyError extends Error {
+  constructor(key, detail = '') {
+    const known = !!(ERRORS[key]);
+    const def = known ? ERRORS[key] : ERRORS.INTERNAL;
+    super(def.message);
+    this.name = 'ProxyError';
+    this.key = known ? key : 'INTERNAL';
+    this.status = def.status;
+    this.code = def.code;
+    this.detail = detail ? String(detail) : '';
+  }
+}
+
+/** 统一错误出口：对外只给 code + 固定文案；detail 只进日志（调用方保证 detail 不含账号等敏感信息）。 */
+function errorResponse(err) {
+  const e = err instanceof ProxyError ? err : new ProxyError('INTERNAL', err && err.message ? err.message : err);
+  console.error(`[docker-hub-proxy] ${e.key}${e.detail ? ' — ' + e.detail : ''}`);
+  return jsonError(e.status, e.code, ERRORS[e.key].message);
+}
+
+/** 回源 fetch：网络层失败统一抛 UPSTREAM_UNAVAILABLE，底层错误文本不外传。 */
+async function upstreamFetch(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch (e) {
+    throw new ProxyError('UPSTREAM_UNAVAILABLE', e && e.message ? e.message : e);
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     try {
       return await handleRequest(request, env);
     } catch (err) {
-      return new Response(`proxy error: ${err && err.message ? err.message : err}`, {
-        status: 502,
-        headers: corsBase(),
-      });
+      return errorResponse(err);
     }
   },
 };
@@ -120,7 +157,7 @@ async function proxyAuth(request, url, env) {
   if (env && env.DH_USERNAME && env.DH_PASSWORD) {
     headers.set('Authorization', 'Basic ' + btoa(`${env.DH_USERNAME}:${env.DH_PASSWORD}`));
   }
-  const res = await fetch(upstream, { method: request.method, headers, redirect: 'follow' });
+  const res = await upstreamFetch(upstream, { method: request.method, headers, redirect: 'follow' });
   return passthrough(res);
 }
 
@@ -151,7 +188,7 @@ async function proxyRegistry(request, url, env) {
   } else if (protectedMode && accountScope !== null) {
     res = await fetchWithAnonymousToken(upstream, request.method, headers, accountScope);
   } else {
-    res = await fetch(upstream, { method: request.method, headers, redirect: 'manual' });
+    res = await upstreamFetch(upstream, { method: request.method, headers, redirect: 'manual' });
   }
 
   return rewriteRegistryResponse(res, url);
@@ -201,13 +238,17 @@ async function mintToken(env, account, scope) {
   params.set('service', AUTH_SERVICE);
   if (scope) params.set('scope', scope);
 
-  const res = await fetch(`https://${AUTH_HOST}/token?${params.toString()}`, {
+  const res = await upstreamFetch(`https://${AUTH_HOST}/token?${params.toString()}`, {
     headers: account ? { Authorization: 'Basic ' + btoa(`${account.username}:${account.password}`) } : {},
   });
-  if (!res.ok) throw new Error(`auth.docker.io token request failed: ${res.status}`);
-  const data = await res.json();
-  const token = data.token || data.access_token;
-  if (!token) throw new Error('auth.docker.io returned no token');
+  if (!res.ok) {
+    // 401/403 = 配置的凭据被拒（配置问题，重试无用）；其它 = token 服务异常。状态码只进日志。
+    const rejected = account && (res.status === 401 || res.status === 403);
+    throw new ProxyError(rejected ? 'UPSTREAM_AUTH_FAILED' : 'UPSTREAM_TOKEN_FAILED', `${AUTH_HOST} token endpoint answered ${res.status}`);
+  }
+  const data = await res.json().catch(() => null);
+  const token = data && (data.token || data.access_token);
+  if (!token) throw new ProxyError('UPSTREAM_TOKEN_FAILED', `${AUTH_HOST} token response had no token`);
 
   if (tokenCache.size > TOKEN_CACHE_MAX) tokenCache.clear();
   const expiresIn = Number(data.expires_in) || 300;
@@ -219,7 +260,7 @@ async function mintToken(env, account, scope) {
 async function fetchWithAnonymousToken(upstream, method, headers, scope) {
   let token = await mintToken(null, null, scope);
   headers.set('Authorization', 'Bearer ' + token);
-  let res = await fetch(upstream, { method, headers, redirect: 'manual' });
+  let res = await upstreamFetch(upstream, { method, headers, redirect: 'manual' });
 
   if (res.status === 401) {
     const wwwAuth = res.headers.get('www-authenticate') || '';
@@ -230,27 +271,31 @@ async function fetchWithAnonymousToken(upstream, method, headers, scope) {
         res.body && res.body.cancel && (await res.body.cancel());
         token = await mintToken(null, null, retryScope);
         headers.set('Authorization', 'Bearer ' + token);
-        res = await fetch(upstream, { method, headers, redirect: 'manual' });
+        res = await upstreamFetch(upstream, { method, headers, redirect: 'manual' });
       } catch (e) {}
     }
   }
   return res;
 }
 
-/** 用账号池依次尝试：取号→mint→上游；429 则冷却该号并换下一个；401(scope) 同号重试一次。 */
+/** 用账号池依次尝试：取号→mint→上游；429 则冷却该号并换下一个；401(scope) 同号重试一次。
+ *  全部失败时按真实原因返回错误码：有 429 → 429 TOOMANYREQUESTS；凭据被拒 → 503 UPSTREAM_AUTH_FAILED；否则 502。 */
 async function fetchWithAccountPool(env, upstream, method, headers, scope) {
   const accounts = await getAvailableAccounts(env);
   if (!accounts.length) return noAccountsResponse();
 
+  let rateLimited = false; // 本轮有账号触发 429（额度耗尽，已冷却）
+  let rejected = ''; // 首个被 auth.docker.io 拒绝的 detail（凭据失效，不冷却）
   for (const account of accounts) {
     let token;
     try {
       token = await mintToken(env, account, scope);
     } catch (e) {
-      continue; // 签到失败，换下一个
+      if (e instanceof ProxyError && e.key === 'UPSTREAM_AUTH_FAILED' && !rejected) rejected = e.detail;
+      continue; // 取 token 失败（凭据被拒 / token 服务异常 / 不可达），换下一个
     }
     headers.set('Authorization', 'Bearer ' + token);
-    let res = await fetch(upstream, { method, headers, redirect: 'manual' });
+    let res = await upstreamFetch(upstream, { method, headers, redirect: 'manual' });
 
     // 上游 401 多为 scope 不符（如 /v2/ ping）：按上游要求的 scope 同号重试一次
     if (res.status === 401) {
@@ -262,7 +307,7 @@ async function fetchWithAccountPool(env, upstream, method, headers, scope) {
           res.body && res.body.cancel && (await res.body.cancel());
           token = await mintToken(env, account, retryScope);
           headers.set('Authorization', 'Bearer ' + token);
-          res = await fetch(upstream, { method, headers, redirect: 'manual' });
+          res = await upstreamFetch(upstream, { method, headers, redirect: 'manual' });
         } catch (e) {}
       }
     }
@@ -271,6 +316,7 @@ async function fetchWithAccountPool(env, upstream, method, headers, scope) {
       // 该账号额度耗尽：冷却并尝试下一个账号
       res.body && res.body.cancel && (await res.body.cancel());
       await coolDownAccount(env, account.username);
+      rateLimited = true;
       continue;
     }
 
@@ -278,8 +324,9 @@ async function fetchWithAccountPool(env, upstream, method, headers, scope) {
     await markUsed(env, account.username);
     return res;
   }
-  // 所有账号均被限流
-  return rateLimitedResponse();
+  if (rateLimited) return rateLimitedResponse();
+  if (rejected) return errorResponse(new ProxyError('UPSTREAM_AUTH_FAILED', `all ${accounts.length} account(s) rejected: ${rejected}`));
+  return errorResponse(new ProxyError('UPSTREAM_TOKEN_FAILED', `no account obtained a token (${accounts.length} tried)`));
 }
 
 /** 标记账号最近使用时间（D1，用于轮询）。必须 await，否则响应返回后写入会被取消。 */
@@ -447,12 +494,7 @@ async function handleCdnRedirect(request, url, env) {
   }
   const upstream = `https://${parsed.host}${parsed.path}${url.search}`;
   const headers = buildUpstreamHeaders(request);
-  let res;
-  try {
-    res = await fetch(upstream, { method: request.method, headers, redirect: 'manual' });
-  } catch (e) {
-    return new Response(`upstream error: ${e.message}`, { status: 502, headers: corsBase() });
-  }
+  const res = await upstreamFetch(upstream, { method: request.method, headers, redirect: 'manual' });
   const h = new Headers(res.headers);
   stripRevealingHeaders(h);
   // CDN 若再次跳转，继续改写

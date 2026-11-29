@@ -1,0 +1,109 @@
+// Unit checks for the error-code paths of src/index.js with a mocked upstream (no network, no docker). Run: node ci/unit/errorpaths.test.mjs
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const mod = (await import(pathToFileURL(path.join(import.meta.dirname, '..', '..', 'src', 'index.js')).href)).default;
+
+const ORIGIN = 'https://mirror.example';
+const KEY = 'k';
+let logLines = [];
+const origErr = console.error;
+console.error = (...a) => { logLines.push(a.join(' ')); };
+
+function mockUpstream({ authStatus = 200, registryStatus = 200, registryAuth, throwOn = null, cdnStatus = 200 } = {}) {
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url);
+    const h = new Headers(init.headers || {});
+    if (url.host === 'auth.docker.io') {
+      if (throwOn === 'auth') throw new TypeError('Network connection lost (secret internal detail)');
+      if (authStatus !== 200) return new Response('{"errors":[{"code":"UNAUTHORIZED","detail":"secret-detail"}]}', { status: authStatus });
+      return new Response(JSON.stringify({ token: 'tok-anon', expires_in: 300 }));
+    }
+    if (url.host === 'registry-1.docker.io') {
+      if (throwOn === 'registry') throw new TypeError('fetch failed: ECONNRESET 10.0.0.1');
+      if (registryStatus === 429) return new Response('{"errors":[{"code":"TOOMANYREQUESTS"}]}', { status: 429 });
+      return new Response('{}', { status: registryStatus });
+    }
+    if (url.host.endsWith('docker.com')) {
+      if (throwOn === 'cdn') throw new TypeError('connect ENOTFOUND cdn.internal');
+      return new Response('blob', { status: cdnStatus });
+    }
+    throw new Error('unexpected host ' + url.host);
+  };
+}
+async function jwt(scope) {
+  const r = await mod.fetch(new Request(`${ORIGIN}/token?service=registry.docker.io&scope=${encodeURIComponent(scope)}`), { PROXY_TOKEN_KEY: KEY }, {});
+  return (await r.json()).token;
+}
+async function call(path, env, headers = {}) {
+  return mod.fetch(new Request(ORIGIN + path, { headers }), env, {});
+}
+const results = [];
+function check(name, cond, detail = '') { results.push(cond); console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`); }
+
+// 1. protected+anon, auth.docker.io 500 → 502 UPSTREAM_TOKEN_FAILED, sanitized body, detail only in logs
+{
+  logLines = []; mockUpstream({ authStatus: 500 });
+  const t = await jwt('repository:library/alpine:pull');
+  const r = await call('/v2/library/alpine/manifests/latest', { PROXY_TOKEN_KEY: KEY }, { authorization: 'Bearer ' + t });
+  const body = await r.text();
+  check('auth 500 → 502 UPSTREAM_TOKEN_FAILED', r.status === 502 && body.includes('"UPSTREAM_TOKEN_FAILED"'), `status=${r.status} body=${body}`);
+  check('auth 500 → body has no upstream status/host text', !/500|auth\.docker\.io|token endpoint/.test(body), body);
+  check('auth 500 → detail logged server-side', logLines.some(l => l.includes('UPSTREAM_TOKEN_FAILED') && l.includes('500')), logLines.join(' | '));
+}
+// 2. account mode, auth.docker.io 401 → 503 UPSTREAM_AUTH_FAILED (not 429), no creds/status in body
+{
+  logLines = []; mockUpstream({ authStatus: 401 });
+  const env = { DH_USERNAME: 'alice-secret-user', DH_PASSWORD: 'pw-secret' };
+  const r = await call('/v2/', env);
+  const body = await r.text();
+  check('bad creds → 503 UPSTREAM_AUTH_FAILED', r.status === 503 && body.includes('"UPSTREAM_AUTH_FAILED"'), `status=${r.status} body=${body}`);
+  check('bad creds → no Retry-After (not a rate limit)', !r.headers.get('retry-after'), `retry-after=${r.headers.get('retry-after')}`);
+  check('bad creds → body leaks neither creds nor upstream status', !/alice-secret-user|pw-secret|401|auth\.docker\.io/.test(body), body);
+  check('bad creds → log has status but no username/password', logLines.some(l => l.includes('401')) && !logLines.join().includes('alice-secret-user') && !logLines.join().includes('pw-secret'), logLines.join(' | '));
+}
+// 3. mixed: account A gets 429 at registry (needs a valid token first), account B rejected → 429 wins
+{
+  logLines = []; let authCalls = 0;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url);
+    const h = new Headers(init.headers || {});
+    if (url.host === 'auth.docker.io') { authCalls++; const basic = h.get('authorization'); return basic === 'Basic ' + btoa('good:pw') ? new Response(JSON.stringify({ token: 'tok-good', expires_in: 300 })) : new Response('{}', { status: 401 }); }
+    if (url.host === 'registry-1.docker.io') return new Response('{}', { status: 429 });
+    throw new Error('unexpected ' + url.host);
+  };
+  const env = { DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [{ username: 'good', password: 'pw' }, { username: 'bad', password: 'nope' }] }), run: async () => ({}) }) }) } };
+  const r = await call('/v2/', env);
+  check('one 429 + one rejected → 429 TOOMANYREQUESTS with Retry-After', r.status === 429 && (await r.text()).includes('TOOMANYREQUESTS') && r.headers.get('retry-after') === '21600', `status=${r.status}`);
+}
+// 4. registry network error → 502 UPSTREAM_UNAVAILABLE (passthrough mode)
+{
+  logLines = []; mockUpstream({ throwOn: 'registry' });
+  const r = await call('/v2/library/alpine/manifests/latest', {});
+  const body = await r.text();
+  check('registry fetch throws → 502 UPSTREAM_UNAVAILABLE, no ECONNRESET text', r.status === 502 && body.includes('"UPSTREAM_UNAVAILABLE"') && !body.includes('ECONNRESET') && !body.includes('10.0.0.1'), `status=${r.status} body=${body}`);
+  check('registry fetch throws → underlying text only in logs', logLines.some(l => l.includes('ECONNRESET')), logLines.join(' | '));
+}
+// 5. CDN network error via /redirect_to_* → 502 JSON (was text 'upstream error: <msg>')
+{
+  logLines = []; mockUpstream({ throwOn: 'cdn' });
+  const r = await call('/redirect_to_production.cloudflare.docker.com/x', {});
+  const body = await r.text();
+  check('CDN fetch throws → 502 UPSTREAM_UNAVAILABLE JSON, no ENOTFOUND text', r.status === 502 && body.includes('"UPSTREAM_UNAVAILABLE"') && !body.includes('ENOTFOUND'), `status=${r.status} body=${body} ct=${r.headers.get('content-type')}`);
+}
+// 6. /token passthrough with auth.docker.io unreachable → 502 UPSTREAM_UNAVAILABLE (was 502 'proxy error: <msg>')
+{
+  logLines = []; mockUpstream({ throwOn: 'auth' });
+  const r = await call('/token?service=registry.docker.io', { DH_USERNAME: 'u', DH_PASSWORD: 'p' });
+  const body = await r.text();
+  check('/token passthrough unreachable → 502 UPSTREAM_UNAVAILABLE JSON, no "proxy error:" prefix', r.status === 502 && body.includes('"UPSTREAM_UNAVAILABLE"') && !body.includes('proxy error') && !body.includes('Network connection lost'), `status=${r.status} body=${body}`);
+}
+// 7. happy path regression: protected+anon still 200
+{
+  mockUpstream({});
+  const t = await jwt('repository:library/alpine:pull');
+  const r = await call('/v2/library/alpine/manifests/latest', { PROXY_TOKEN_KEY: KEY }, { authorization: 'Bearer ' + t });
+  check('regression: protected+anon manifest → 200', r.status === 200, `status=${r.status}`);
+}
+console.error = origErr;
+console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);
+process.exit(results.every(Boolean) ? 0 : 1);
