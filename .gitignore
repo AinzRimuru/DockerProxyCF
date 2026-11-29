@@ -9,3 +9,9 @@ dh_pass
 accounts.txt
 .d1_id
 *.log
+
+# ci/e2e generated files
+ci/e2e/logs/
+ci/e2e/.wrangler-state/
+ci/e2e/wrangler.test.jsonc
+__pycache__/

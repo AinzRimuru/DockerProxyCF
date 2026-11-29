@@ -1,0 +1,155 @@
+# E2E CI: real `wrangler dev` (workerd) + real `docker pull` + self-signed MITM (mitmproxy) that decrypts and
+# inspects every request/response between the Worker and Docker Hub / CDN, in every auth mode.
+#
+#   1. pull checks  — explicit `127.0.0.1:8787/library/alpine`, shorthand `127.0.0.1:8787/busybox` (rewriteOfficialImage),
+#                     `registry-mirrors` pull of `hello-world`, /v2/ ping, token dance, manifest HEAD/GET, tags, referrers,
+#                     blob 307 → /redirect_to_* → digest check, docker login (ACCESS_KEY mode)
+#   2. leak checks  — client-visible responses: no credentials / ACCESS_KEY / upstream tokens / ratelimit headers,
+#                     realm always the proxy, structured error codes only; upstream requests: auth.docker.io sees only the
+#                     configured Basic (account modes) or nothing (anonymous), registry never sees a proxy JWT / Basic /
+#                     ACCESS_KEY / Cookie / cf-* / x-forwarded-* values, CDN sees no Authorization/Cookie
+#
+# Topology (all on the runner):
+#   docker / probes ─http─▶ mitmdump :8787 (reverse, keep_host_header) ─▶ workerd :8788 (wrangler dev)
+#   workerd (gid wrkmitm) ─:443─▶ iptables REDIRECT ─▶ mitmdump :18081 (transparent) ─TLS─▶ Docker Hub
+#   workerd trusts the mitm CA through NODE_EXTRA_CA_CERTS (miniflare forwards it as workerd trustedCertificates).
+#
+# Secrets (optional; Settings → Secrets and variables → Actions):
+#   CI_DH_USER / CI_DH_PASS — a *dedicated* Docker Hub account with a read-only PAT. With them the account modes
+#   (single-account, pool, protected-*) also assert that pulls SUCCEED; without them those modes use bogus credentials
+#   and assert failure handling + header hygiene only. Never use a personal account: it is sent to auth.docker.io
+#   from the runner. Secrets are not passed to pull requests from forks.
+#
+# Jobs: `unit` (seconds, no network — error-code paths with a mocked upstream) and `e2e` (the MITM matrix above).
+# Exit codes of ci/e2e/ci_e2e.py: 0 pass · 1 assertion failure · 2 Docker Hub anonymous rate limit (retried) · 3 setup error.
+# Optional repository variable E2E_KNOWN_FAILURES: comma list of failing check names to tolerate (reported, not blocking).
+# Captures (ci/e2e/logs/capture-<mode>.jsonl), results.json and wrangler/mitm logs are uploaded as artifacts.
+
+name: E2E pulls + leak check (MITM)
+
+on:
+  pull_request:
+    paths: &trigger_paths
+      - 'src/**'
+      - 'ci/**'
+      - '.github/workflows/ci-e2e.yml'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'wrangler.jsonc'
+  push:
+    branches: [main]
+    paths: *trigger_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WRANGLER_SEND_METRICS: 'false'
+  DP_VERBOSE: '1'
+
+jobs:
+  unit:
+    name: Error-code unit checks (mocked upstream)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run unit checks (no network, no docker)
+        run: node ci/unit/errorpaths.test.mjs
+
+  e2e:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: anonymous + access-control modes
+            modes: passthrough,protected-anon,protected-access
+            with_creds: false
+          - name: account modes
+            modes: single-account,pool,protected-single,protected-pool-access
+            with_creds: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install wrangler + mitmproxy
+        run: |
+          npm ci --no-audit --no-fund
+          python3 -m venv "$HOME/.mitm"
+          "$HOME/.mitm/bin/pip" install -q mitmproxy
+          "$HOME/.mitm/bin/mitmdump" --version | head -1
+
+      - name: "Prepare runner (redirect gid; docker daemon = local insecure registry + mirror)"
+        run: |
+          # iptables matches the Worker's :443 traffic by gid, so only wrangler/workerd (run via `sg wrkmitm`) is redirected
+          sudo groupadd --system wrkmitm || true
+          sudo usermod -aG wrkmitm "$USER"
+          test "$(sg wrkmitm -c 'id -gn')" = "wrkmitm" || { echo "sg wrkmitm did not take effect"; exit 1; }
+          # the runner has IPv6 but Docker Hub's auth endpoint is dual-stack: keep workerd on v4 so nothing bypasses the v4 REDIRECT rule
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 >/dev/null
+          # docker must talk plain HTTP to the proxy and must try it first for docker.io pulls (registry-mirror test); merge, don't clobber
+          sudo python3 - <<'PY'
+          import json, os
+          p = "/etc/docker/daemon.json"
+          cfg = {}
+          if os.path.exists(p):
+              try:
+                  cfg = json.load(open(p))
+              except Exception:
+                  cfg = {}
+          insecure = cfg.setdefault("insecure-registries", [])
+          for r in ("127.0.0.1:8787", "localhost:8787"):
+              if r not in insecure:
+                  insecure.append(r)
+          cfg["registry-mirrors"] = ["http://127.0.0.1:8787"]
+          json.dump(cfg, open(p, "w"), indent=2)
+          PY
+          sudo systemctl restart docker
+          docker info --format 'mirrors={{json .RegistryConfig.Mirrors}} insecure={{json .RegistryConfig.IndexConfigs}}'
+
+      - name: Run E2E matrix (retries only on Docker Hub anonymous rate limit)
+        env:
+          DP_MODES: ${{ matrix.modes }}
+          # optional repository variable (Settings → Secrets and variables → Actions → Variables): comma list of
+          # check-name substrings to report as "known" instead of failing, e.g. while a fix is pending
+          DP_KNOWN_FAILURES: ${{ vars.E2E_KNOWN_FAILURES }}
+          CI_DH_USER: ${{ matrix.with_creds && secrets.CI_DH_USER || '' }}
+          CI_DH_PASS: ${{ matrix.with_creds && secrets.CI_DH_PASS || '' }}
+        run: |
+          for attempt in 1 2 3; do
+            python3 ci/e2e/ci_e2e.py
+            rc=$?
+            if [ "$rc" -ne 2 ]; then exit "$rc"; fi
+            echo "::warning::Docker Hub anonymous pull rate limit hit (attempt $attempt/3) — retrying in 90s"
+            sleep 90
+          done
+          echo "::error::Docker Hub anonymous pull rate limit persisted after 3 attempts"
+          exit 2
+
+      - name: Upload captures, logs and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.with_creds && 'account-modes' || 'anon-modes' }}
+          path: ci/e2e/logs/
+          if-no-files-found: ignore
+          retention-days: 14
