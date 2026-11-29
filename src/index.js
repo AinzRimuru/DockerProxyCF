@@ -494,6 +494,9 @@ async function handleCdnRedirect(request, url, env) {
   }
   const upstream = `https://${parsed.host}${parsed.path}${url.search}`;
   const headers = buildUpstreamHeaders(request);
+  // CDN 用签名 URL 鉴权：不转发客户端的 Authorization（保护模式下即 proxy JWT）与 Cookie
+  headers.delete('authorization');
+  headers.delete('cookie');
   const res = await upstreamFetch(upstream, { method: request.method, headers, redirect: 'manual' });
   const h = new Headers(res.headers);
   stripRevealingHeaders(h);

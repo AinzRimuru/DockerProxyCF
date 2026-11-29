@@ -104,6 +104,19 @@ function check(name, cond, detail = '') { results.push(cond); console.log(`${con
   const r = await call('/v2/library/alpine/manifests/latest', { PROXY_TOKEN_KEY: KEY }, { authorization: 'Bearer ' + t });
   check('regression: protected+anon manifest → 200', r.status === 200, `status=${r.status}`);
 }
+// 8. /redirect_to_<cdn>/* must not forward the client's Authorization / Cookie to the CDN (CDN uses signed URLs)
+{
+  let seen = null;
+  globalThis.fetch = async (input, init = {}) => {
+    const u = new URL(typeof input === 'string' ? input : input.url);
+    seen = { host: u.host, headers: [...new Headers(init.headers || {}).entries()] };
+    return new Response('blob', { status: 200 });
+  };
+  const r = await call('/redirect_to_production.cloudflare.docker.com/x?sig=1', {}, { authorization: 'Bearer proxy-jwt-value', cookie: 'session=abc', accept: '*/*', range: 'bytes=0-99' });
+  const names = seen.headers.map(([k]) => k.toLowerCase());
+  check('CDN redirect path: Authorization and Cookie are not forwarded', r.status === 200 && !names.includes('authorization') && !names.includes('cookie'), `headers=${names}`);
+  check('CDN redirect path: Accept/Range still forwarded', names.includes('accept') && names.includes('range'), `headers=${names}`);
+}
 console.error = origErr;
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);
 process.exit(results.every(Boolean) ? 0 : 1);

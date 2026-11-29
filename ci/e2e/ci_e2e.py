@@ -652,10 +652,10 @@ def analyse(mode, m, collected, offset, results):
           f"in header={[hjoin(f['req']['headers']).count(ACCESS_KEY) for f in upstream if ACCESS_KEY in hjoin(f['req']['headers'])][:3]} in path={[f['req']['path'][:60] for f in upstream if ACCESS_KEY in f['req']['path']][:3]}")
     if cfw_values:
         log(f"    info: runtime-injected header on every upstream request: cf-worker={sorted(cfw_values)} (workerd adds it after the Worker's fetch(); not controllable from Worker code)")
-    cdn_auth = [(hget(f["req"]["headers"], "authorization") or "") for f in cdn]
+    cdn_auth = [a for a in (hget(f["req"]["headers"], "authorization") or "" for f in cdn) if a]  # non-empty values only
     cdn_jwt = [a for a in cdn_auth if any(j in a for j in proxy_jwts) or (a.startswith("Bearer ") and jwt_header(a[7:]).get("alg") == "HS256")]
     cdn_cookie = [f for f in cdn if "cookie" in f["req"]["headers"]]
-    check("upstream CDN: no Authorization/Cookie forwarded via /redirect_to_* (handleCdnRedirect uses buildUpstreamHeaders verbatim)",
+    check("upstream CDN: no Authorization/Cookie forwarded via /redirect_to_*",
           not cdn_auth and not cdn_cookie,
           f"cdn flows={len(cdn)} with Authorization={len(cdn_auth)} (proxy JWTs={len(cdn_jwt)}) with Cookie={len(cdn_cookie)}")
     if account_mode and not HAVE_REAL_CREDS:
